@@ -1,0 +1,1940 @@
+#!/usr/bin/env python3
+"""
+ugp-rag - ugrep wrapper optimized for RAG knowledge base extraction.
+
+Outputs structured JSON with semantic context for RAG pipelines.
+Supports multiple search patterns with automatic deduplication.
+Supports pagination for browsing large result sets.
+
+Usage:
+    ugp-rag "pattern" path/
+    ugp-rag -e "pattern1" -e "pattern2" path/
+    ugp-rag -f patterns.txt path/
+    ugp-rag -e "pattern*" path/ --start 10 --limit 5
+"""
+
+from __future__ import annotations
+
+# =============================================================================
+# Imports
+# =============================================================================
+
+# Standard library
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TypedDict
+
+# Local imports (boolean parser)
+try:
+    from boolean_parser import (
+        parse_boolean_query,
+        extract_terms,
+        evaluate_expression,
+        ExprNode,
+    )
+    BOOLEAN_PARSER_AVAILABLE = True
+except ImportError:
+    BOOLEAN_PARSER_AVAILABLE = False
+    ExprNode = None  # type: ignore
+
+# =============================================================================
+# Constants
+# =============================================================================
+
+# Script location (for self-sufficiency)
+SCRIPT_DIR: Path = Path(__file__).resolve().parent
+
+# -----------------------------------------------------------------------------
+# Supported File Formats (organized by conversion method)
+# -----------------------------------------------------------------------------
+
+# Plain text formats - ugrep searches directly, no conversion needed
+TEXT_EXTENSIONS: tuple[str, ...] = (
+    "txt", "text",           # Plain text
+    "md", "markdown",        # Markdown
+    "rst",                   # reStructuredText
+    "csv", "tsv",            # Data formats
+    "json", "jsonl",         # JSON
+    "xml", "xsl", "xslt",    # XML
+    "html", "htm", "xhtml",  # HTML
+    "yaml", "yml",           # YAML
+    "ini", "cfg", "conf",    # Config files
+    "log",                   # Log files
+    "tex", "latex",          # LaTeX (also searchable as text)
+    "org",                   # Emacs org-mode
+    "adoc", "asciidoc",      # AsciiDoc
+)
+
+# Pandoc-supported binary formats
+PANDOC_EXTENSIONS: tuple[str, ...] = (
+    "docx",                  # Microsoft Word
+    "odt",                   # OpenDocument Text
+    "rtf",                   # Rich Text Format
+    "epub",                  # E-book
+    "fb2",                   # FictionBook
+    "ipynb",                 # Jupyter Notebook
+)
+
+# PDF format (requires pdftotext)
+PDF_EXTENSIONS: tuple[str, ...] = ("pdf",)
+
+# Office formats requiring special tools
+# xlsx/xls: requires xlsx2csv, ssconvert, or in2csv
+# pptx/ppt: requires pptx2txt or libreoffice
+XLSX_EXTENSIONS: tuple[str, ...] = ("xlsx", "xls")
+PPTX_EXTENSIONS: tuple[str, ...] = ("pptx", "ppt")
+
+# All binary formats that need filters
+BINARY_EXTENSIONS: tuple[str, ...] = (
+    PANDOC_EXTENSIONS + PDF_EXTENSIONS + XLSX_EXTENSIONS + PPTX_EXTENSIONS
+)
+
+# All supported extensions (text + binary)
+SUPPORTED_EXTENSIONS: tuple[str, ...] = TEXT_EXTENSIONS + BINARY_EXTENSIONS
+
+# Build regex pattern for all extensions
+EXTENSIONS_PATTERN: str = "|".join(SUPPORTED_EXTENSIONS)
+EXTENSIONS_REGEX: str = rf"\.({EXTENSIONS_PATTERN})$"
+
+# ugrep output parsing patterns
+MATCH_LINE_PATTERN: re.Pattern[str] = re.compile(
+    rf'^(.+?\.({EXTENSIONS_PATTERN})):(\d+):(.*)$'
+)
+CONTEXT_LINE_PATTERN: re.Pattern[str] = re.compile(
+    rf'^(.+?\.({EXTENSIONS_PATTERN}))-(\d+)-(.*)$'
+)
+
+# Section header detection patterns (ordered by priority)
+# Each pattern should match the full header line
+SECTION_HEADER_PATTERNS: list[re.Pattern[str]] = [
+    # Numbered sections: 1.4, 5.2.1, 12.3.4.5
+    re.compile(r'^\s*(\d+(?:\.\d+)+)\s+(.+)$', re.UNICODE),
+    # Simple numbered: 1 Title, 12 Title
+    re.compile(r'^\s*(\d+)\s+([A-ZА-Я].+)$', re.UNICODE),
+    # Mixed numbered-lettered: 4a), 3.1a), 2b.
+    re.compile(r'^\s*(\d+(?:\.\d+)*[a-zA-Zа-яА-Я])[.)]\s*(.+)$', re.UNICODE),
+    # Lettered with parenthesis: a), b), A), B), а), б)
+    re.compile(r'^\s*([a-zA-Zа-яА-Я])\)\s+(.+)$', re.UNICODE),
+    # Lettered with period: A., B., a., b.
+    re.compile(r'^\s*([a-zA-Zа-яА-Я])\.\s+(.+)$', re.UNICODE),
+    # Roman numerals with period: I., II., III., IV., V., VI., VII., VIII., IX., X.
+    re.compile(r'^\s*((?:X{0,3}(?:IX|IV|V?I{0,3})|(?:x{0,3}(?:ix|iv|v?i{0,3}))))\.\s+(.+)$', re.UNICODE),
+    # Roman numerals with parenthesis: I), II), III)
+    re.compile(r'^\s*((?:X{0,3}(?:IX|IV|V?I{0,3})|(?:x{0,3}(?:ix|iv|v?i{0,3}))))\)\s+(.+)$', re.UNICODE),
+    # English structural headers
+    re.compile(r'^\s*(Chapter|Section|Part|Article|Appendix|Annex|Attachment|Schedule|Exhibit)\s+(\d+|[A-Z]|[IVXLC]+)\b.*$', re.IGNORECASE | re.UNICODE),
+    # Russian structural headers
+    re.compile(r'^\s*(Глава|Раздел|Часть|Статья|Приложение|Пункт|Параграф)\s+(\d+|[А-Я])\b.*$', re.UNICODE),
+]
+
+# All-caps header pattern (for document titles and major sections)
+CAPS_HEADER_PATTERN: re.Pattern[str] = re.compile(
+    r'^[A-ZА-Я][A-ZА-Я\s,().:;-]+$', re.UNICODE
+)
+
+# Divider pattern (horizontal rules)
+DIVIDER_PATTERN: re.Pattern[str] = re.compile(r'^[-=_*]{3,}$')
+
+# Format categories for splitting strategies
+FORMAT_DOCUMENT: str = "document"
+FORMAT_SPREADSHEET: str = "spreadsheet"
+FORMAT_STRUCTURED: str = "structured"
+FORMAT_TEXT: str = "text"
+
+# Extension to format category mapping
+EXTENSION_FORMAT_MAP: dict[str, str] = {
+    # Document formats
+    "docx": FORMAT_DOCUMENT,
+    "odt": FORMAT_DOCUMENT,
+    "rtf": FORMAT_DOCUMENT,
+    "pdf": FORMAT_DOCUMENT,
+    "epub": FORMAT_DOCUMENT,
+    "fb2": FORMAT_DOCUMENT,
+    # Spreadsheet formats
+    "csv": FORMAT_SPREADSHEET,
+    "tsv": FORMAT_SPREADSHEET,
+    "xlsx": FORMAT_SPREADSHEET,
+    "xls": FORMAT_SPREADSHEET,
+    # Structured data formats
+    "json": FORMAT_STRUCTURED,
+    "jsonl": FORMAT_STRUCTURED,
+    "xml": FORMAT_STRUCTURED,
+    "xsl": FORMAT_STRUCTURED,
+    "xslt": FORMAT_STRUCTURED,
+    "html": FORMAT_STRUCTURED,
+    "htm": FORMAT_STRUCTURED,
+    "xhtml": FORMAT_STRUCTURED,
+    "yaml": FORMAT_STRUCTURED,
+    "yml": FORMAT_STRUCTURED,
+    "ini": FORMAT_STRUCTURED,
+    "cfg": FORMAT_STRUCTURED,
+    "conf": FORMAT_STRUCTURED,
+    # Text formats
+    "txt": FORMAT_TEXT,
+    "text": FORMAT_TEXT,
+    "md": FORMAT_TEXT,
+    "markdown": FORMAT_TEXT,
+    "rst": FORMAT_TEXT,
+    "org": FORMAT_TEXT,
+    "adoc": FORMAT_TEXT,
+    "asciidoc": FORMAT_TEXT,
+    "tex": FORMAT_TEXT,
+    "latex": FORMAT_TEXT,
+    "log": FORMAT_TEXT,
+    "ipynb": FORMAT_TEXT,
+}
+
+# Default values
+DEFAULT_MAX_CHARS: int = 1500
+DEFAULT_CONTEXT_BEFORE: int = 5
+DEFAULT_CONTEXT_AFTER: int = 10
+DEFAULT_START: int = 0
+SEARCH_TIMEOUT_SECONDS: int = 120
+TOOL_CHECK_TIMEOUT: int = 5
+MAX_MATCH_TEXT_LENGTH: int = 200
+MAX_HEADER_LENGTH: int = 120
+MAX_CAPS_HEADER_LENGTH: int = 80
+HEADER_SEARCH_RANGE: int = 10
+
+# Cache configuration (tool detection)
+DEFAULT_CONFIG_DIR: Path = SCRIPT_DIR
+CACHE_SUBDIR: str = "tmp"
+CACHE_FILENAME: str = "cached.json"
+MAX_PARAGRAPH_CHARS: int = 1000
+
+# Search index cache configuration
+SEARCH_INDEX_SUBDIR: str = "search_index"
+SEARCH_INDEX_MANIFEST: str = "manifest.json"
+SEARCH_INDEX_VERSION: int = 1
+PARALLEL_CONVERSION_WORKERS: int = 4
+
+# Error messages
+ERROR_UGREP_NOT_FOUND: str = '{"error": "ugrep not found"}'
+ERROR_SEARCH_TIMEOUT: str = '{"error": "Search timeout"}'
+ERROR_NO_PATTERNS: str = "No search patterns provided. Use positional argument, -e, -f, or -q"
+ERROR_BOOLEAN_PARSER_NOT_AVAILABLE: str = (
+    '{"error": "Boolean query parser not available. Install pyparsing: pip install pyparsing"}'
+)
+ERROR_BOOLEAN_QUERY_PARSE: str = '{"error": "Failed to parse boolean query: %s"}'
+
+
+# =============================================================================
+# Type Definitions
+# =============================================================================
+
+class ChunkDict(TypedDict):
+    """Type definition for a search result chunk."""
+
+    document: str
+    file_path: str  # Relative path to search directory
+    line: int
+    section_header: str
+    matched_patterns: list[str]
+    match_text: str
+    context: str
+
+
+class SearchStats(TypedDict):
+    """Type definition for search statistics."""
+
+    elapsed_ms: float
+    files_searched: int
+    files_cached: int
+    text_files: int
+    binary_files: int
+
+
+class PaginationDict(TypedDict):
+    """Type definition for pagination metadata."""
+
+    start: int
+    limit: int | None
+    returned: int
+    total_chunks: int
+    current_page: int
+    total_pages: int
+
+
+class ResultDict(TypedDict):
+    """Type definition for the full result object."""
+
+    stats: SearchStats
+    pagination: PaginationDict
+    chunks: list[ChunkDict]
+
+
+class ParsedLine(TypedDict):
+    """Type definition for a parsed ugrep output line."""
+
+    filepath: str
+    linenum: int
+    content: str
+    is_match: bool
+    format_hint: str
+
+
+class ToolsDict(TypedDict):
+    """Type definition for detected tools status."""
+
+    pandoc: bool
+    pdftotext: bool
+    xlsx2csv: bool
+    ssconvert: bool
+    in2csv: bool
+    pptx2txt: bool
+    catppt: bool
+
+
+class ConfigCache(TypedDict):
+    """Type definition for the cached configuration."""
+
+    created_at: str
+    filters: str
+    tools: ToolsDict
+
+
+class SearchIndexEntry(TypedDict):
+    """Type definition for a single cached file entry."""
+
+    mtime: float
+    size: int
+
+
+class SearchIndexManifest(TypedDict):
+    """Type definition for the search index manifest."""
+
+    version: int
+    search_path: str
+    path_hash: str
+    created_at: str
+    updated_at: str
+    entries: dict[str, SearchIndexEntry]  # relative_path -> entry
+
+
+# =============================================================================
+# Configuration Caching
+# =============================================================================
+
+def _get_cache_path(config_dir: Path) -> Path:
+    """Get the path to the cache file.
+
+    Args:
+        config_dir: Base directory for configuration.
+
+    Returns:
+        Path to the cache JSON file.
+    """
+    return config_dir / CACHE_SUBDIR / CACHE_FILENAME
+
+
+def _detect_tools() -> ToolsDict:
+    """Detect which conversion tools are available.
+
+    Returns:
+        Dictionary mapping tool names to availability status.
+    """
+    return {
+        "pandoc": _check_tool_available(["pandoc", "--version"]),
+        "pdftotext": _check_tool_available(["pdftotext", "-v"]),
+        "xlsx2csv": _check_tool_available(["xlsx2csv", "--help"]),
+        "ssconvert": _check_tool_available(["ssconvert", "--help"]),
+        "in2csv": _check_tool_available(["in2csv", "--help"]),
+        "pptx2txt": _check_tool_available(["pptx2txt", "--help"]),
+        "catppt": _check_tool_available(["catppt", "-h"]),
+    }
+
+
+def _build_filters_from_tools(tools: ToolsDict) -> str:
+    """Build filter string from detected tools.
+
+    Args:
+        tools: Dictionary of tool availability.
+
+    Returns:
+        Comma-separated filter configuration string for ugrep.
+    """
+    filters: list[str] = []
+
+    # Pandoc for document formats (docx, odt, rtf, epub, fb2, ipynb)
+    if tools["pandoc"]:
+        pandoc_exts = ",".join(PANDOC_EXTENSIONS)
+        filters.append(f"{pandoc_exts}:pandoc --wrap=none % -t plain -o -")
+
+    # pdftotext for PDF
+    if tools["pdftotext"]:
+        filters.append("pdf:pdftotext % -")
+
+    # xlsx2csv for Excel (preferred - Python package)
+    if tools["xlsx2csv"]:
+        filters.append("xlsx,xls:xlsx2csv %")
+    # Fallback: ssconvert from Gnumeric
+    elif tools["ssconvert"]:
+        filters.append("xlsx,xls:ssconvert --export-type=Gnumeric_stf:stf_csv % /dev/stdout")
+    # Fallback: in2csv from csvkit
+    elif tools["in2csv"]:
+        filters.append("xlsx,xls:in2csv %")
+
+    # pptx2txt for PowerPoint (if available)
+    if tools["pptx2txt"]:
+        filters.append("pptx,ppt:pptx2txt %")
+    # Fallback: catppt from catdoc package
+    elif tools["catppt"]:
+        filters.append("pptx,ppt:catppt %")
+
+    return ",".join(filters)
+
+
+def _load_cache(cache_path: Path) -> ConfigCache | None:
+    """Load cached configuration if it exists.
+
+    Args:
+        cache_path: Path to the cache file.
+
+    Returns:
+        Cached configuration or None if not found/invalid.
+    """
+    if not cache_path.exists():
+        return None
+
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            # Validate required fields
+            if "created_at" in data and "filters" in data and "tools" in data:
+                return data
+    except (json.JSONDecodeError, OSError):
+        pass
+
+    return None
+
+
+def _save_cache(cache_path: Path, config: ConfigCache) -> None:
+    """Save configuration to cache file.
+
+    Args:
+        cache_path: Path to the cache file.
+        config: Configuration to save.
+    """
+    # Create directory if needed
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+
+
+def load_or_create_config(config_dir: Path) -> str:
+    """Load cached filters or detect and cache them.
+
+    Args:
+        config_dir: Base directory for configuration.
+
+    Returns:
+        Filter configuration string for ugrep.
+    """
+    cache_path = _get_cache_path(config_dir)
+
+    # Try to load existing cache
+    cached = _load_cache(cache_path)
+    if cached is not None:
+        return cached["filters"]
+
+    # Detect tools and build filters
+    tools = _detect_tools()
+    filters = _build_filters_from_tools(tools)
+
+    # Save to cache
+    config: ConfigCache = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "filters": filters,
+        "tools": tools,
+    }
+    _save_cache(cache_path, config)
+
+    return filters
+
+
+# =============================================================================
+# Search Index Cache
+# =============================================================================
+
+def _compute_path_hash(path: str) -> str:
+    """Compute a short hash for a path to use as cache directory name.
+
+    Args:
+        path: Absolute path to hash.
+
+    Returns:
+        First 12 characters of SHA256 hash.
+    """
+    return hashlib.sha256(path.encode()).hexdigest()[:12]
+
+
+def _get_search_index_dir(config_dir: Path, search_path: Path) -> Path:
+    """Get the search index directory for a given search path.
+
+    Args:
+        config_dir: Base configuration directory.
+        search_path: Path being searched.
+
+    Returns:
+        Path to the search index directory.
+    """
+    path_hash = _compute_path_hash(str(search_path.resolve()))
+    return config_dir / CACHE_SUBDIR / SEARCH_INDEX_SUBDIR / path_hash
+
+
+def _load_search_manifest(index_dir: Path) -> SearchIndexManifest | None:
+    """Load search index manifest if it exists.
+
+    Args:
+        index_dir: Search index directory.
+
+    Returns:
+        Manifest dictionary or None if not found/invalid.
+    """
+    manifest_path = index_dir / SEARCH_INDEX_MANIFEST
+    if not manifest_path.exists():
+        return None
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if data.get("version") == SEARCH_INDEX_VERSION:
+                return data
+    except (json.JSONDecodeError, OSError):
+        pass
+
+    return None
+
+
+def _save_search_manifest(index_dir: Path, manifest: SearchIndexManifest) -> None:
+    """Save search index manifest.
+
+    Args:
+        index_dir: Search index directory.
+        manifest: Manifest to save.
+    """
+    index_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = index_dir / SEARCH_INDEX_MANIFEST
+
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+
+def _is_cache_valid(
+    original: Path,
+    entry: SearchIndexEntry | None,
+    cache_file: Path
+) -> bool:
+    """Check if cached version is valid (original not modified).
+
+    Args:
+        original: Path to original file.
+        entry: Manifest entry for the file.
+        cache_file: Path to cached .txt file.
+
+    Returns:
+        True if cache is valid, False if needs regeneration.
+    """
+    if entry is None or not cache_file.exists():
+        return False
+
+    try:
+        stat = original.stat()
+        return (
+            abs(stat.st_mtime - entry["mtime"]) < 0.001 and
+            stat.st_size == entry["size"]
+        )
+    except OSError:
+        return False
+
+
+def _convert_file_to_text(
+    original: Path,
+    cache_file: Path,
+    tools: ToolsDict
+) -> bool:
+    """Convert a binary file to plain text.
+
+    Args:
+        original: Path to original binary file.
+        cache_file: Path to output text file.
+        tools: Available conversion tools.
+
+    Returns:
+        True if conversion succeeded, False otherwise.
+    """
+    ext = original.suffix.lower().lstrip(".")
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if ext in PANDOC_EXTENSIONS and tools["pandoc"]:
+            result = subprocess.run(
+                ["pandoc", "--wrap=none", str(original), "-t", "plain"],
+                capture_output=True,
+                text=True,
+                timeout=60
+            )
+            if result.returncode == 0:
+                cache_file.write_text(result.stdout, encoding="utf-8")
+                return True
+
+        elif ext in PDF_EXTENSIONS and tools["pdftotext"]:
+            result = subprocess.run(
+                ["pdftotext", str(original), "-"],
+                capture_output=True,
+                text=True,
+                timeout=60
+            )
+            if result.returncode == 0:
+                cache_file.write_text(result.stdout, encoding="utf-8")
+                return True
+
+        elif ext in XLSX_EXTENSIONS:
+            if tools["xlsx2csv"]:
+                result = subprocess.run(
+                    ["xlsx2csv", str(original)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+            elif tools["ssconvert"]:
+                result = subprocess.run(
+                    ["ssconvert", "--export-type=Gnumeric_stf:stf_csv",
+                     str(original), "/dev/stdout"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+            elif tools["in2csv"]:
+                result = subprocess.run(
+                    ["in2csv", str(original)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+            else:
+                return False
+
+            if result.returncode == 0:
+                cache_file.write_text(result.stdout, encoding="utf-8")
+                return True
+
+        elif ext in PPTX_EXTENSIONS:
+            if tools["pptx2txt"]:
+                result = subprocess.run(
+                    ["pptx2txt", str(original)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+            elif tools["catppt"]:
+                result = subprocess.run(
+                    ["catppt", str(original)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60
+                )
+            else:
+                return False
+
+            if result.returncode == 0:
+                cache_file.write_text(result.stdout, encoding="utf-8")
+                return True
+
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+    return False
+
+
+def _validate_and_update_cache(
+    search_path: Path,
+    index_dir: Path,
+    tools: ToolsDict
+) -> SearchIndexManifest:
+    """Validate cache and update stale entries.
+
+    Args:
+        search_path: Path being searched.
+        index_dir: Search index directory.
+        tools: Available conversion tools.
+
+    Returns:
+        Updated manifest with all entries valid.
+    """
+    manifest = _load_search_manifest(index_dir)
+    now = datetime.now(timezone.utc).isoformat()
+
+    if manifest is None:
+        manifest = {
+            "version": SEARCH_INDEX_VERSION,
+            "search_path": str(search_path.resolve()),
+            "path_hash": _compute_path_hash(str(search_path.resolve())),
+            "created_at": now,
+            "updated_at": now,
+            "entries": {},
+        }
+
+    entries = manifest["entries"]
+    stale_files: list[tuple[Path, str]] = []  # (original, rel_path)
+    seen_paths: set[str] = set()
+
+    # Find all binary files and check cache validity
+    for original in search_path.rglob("*"):
+        if not original.is_file():
+            continue
+
+        ext = original.suffix.lower().lstrip(".")
+        if ext not in BINARY_EXTENSIONS:
+            continue
+
+        rel_path = str(original.relative_to(search_path))
+        seen_paths.add(rel_path)
+
+        cache_file = index_dir / (rel_path + ".txt")
+        entry = entries.get(rel_path)
+
+        if not _is_cache_valid(original, entry, cache_file):
+            stale_files.append((original, rel_path))
+
+    # Remove entries for deleted files
+    deleted = set(entries.keys()) - seen_paths
+    for rel_path in deleted:
+        del entries[rel_path]
+        cache_file = index_dir / (rel_path + ".txt")
+        if cache_file.exists():
+            cache_file.unlink()
+
+    # Convert stale files in parallel
+    if stale_files:
+        def convert_task(item: tuple[Path, str]) -> tuple[str, bool, float, int]:
+            original, rel_path = item
+            cache_file = index_dir / (rel_path + ".txt")
+            success = _convert_file_to_text(original, cache_file, tools)
+            stat = original.stat()
+            return rel_path, success, stat.st_mtime, stat.st_size
+
+        with ThreadPoolExecutor(max_workers=PARALLEL_CONVERSION_WORKERS) as executor:
+            futures = {executor.submit(convert_task, item): item for item in stale_files}
+            for future in as_completed(futures):
+                try:
+                    rel_path, success, mtime, size = future.result()
+                    if success:
+                        entries[rel_path] = {"mtime": mtime, "size": size}
+                except Exception:
+                    pass
+
+    manifest["updated_at"] = now
+    _save_search_manifest(index_dir, manifest)
+
+    return manifest
+
+
+# =============================================================================
+# Format Detection
+# =============================================================================
+
+def _detect_source_format(filepath: str) -> str:
+    """Detect the format category of a file based on its extension.
+
+    Args:
+        filepath: Path to the file.
+
+    Returns:
+        Format category: "document", "spreadsheet", "structured", or "text".
+    """
+    # Extract extension (lowercase, without dot)
+    path = Path(filepath)
+    ext = path.suffix.lower().lstrip(".")
+
+    return EXTENSION_FORMAT_MAP.get(ext, FORMAT_TEXT)
+
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+def _check_tool_available(cmd: list[str]) -> bool:
+    """Check if a command-line tool is available.
+
+    Args:
+        cmd: Command to run for version check.
+
+    Returns:
+        True if tool is available, False otherwise.
+    """
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_CHECK_TIMEOUT)
+        return True
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
+def _find_filters() -> str:
+    """Build filter string for ugrep based on available tools.
+
+    Checks for available conversion tools and builds appropriate filters
+    for each supported binary format.
+
+    Returns:
+        Comma-separated filter configuration string for ugrep.
+    """
+    filters: list[str] = []
+
+    # Pandoc for document formats (docx, odt, rtf, epub, fb2, ipynb)
+    if _check_tool_available(["pandoc", "--version"]):
+        pandoc_exts = ",".join(PANDOC_EXTENSIONS)
+        filters.append(f"{pandoc_exts}:pandoc --wrap=none % -t plain -o -")
+
+    # pdftotext for PDF
+    if _check_tool_available(["pdftotext", "-v"]):
+        filters.append("pdf:pdftotext % -")
+
+    # xlsx2csv for Excel (preferred - Python package)
+    if _check_tool_available(["xlsx2csv", "--help"]):
+        filters.append("xlsx,xls:xlsx2csv %")
+    # Fallback: ssconvert from Gnumeric
+    elif _check_tool_available(["ssconvert", "--help"]):
+        filters.append("xlsx,xls:ssconvert --export-type=Gnumeric_stf:stf_csv % /dev/stdout")
+    # Fallback: in2csv from csvkit
+    elif _check_tool_available(["in2csv", "--help"]):
+        filters.append("xlsx,xls:in2csv %")
+
+    # pptx2txt for PowerPoint (if available)
+    if _check_tool_available(["pptx2txt", "--help"]):
+        filters.append("pptx,ppt:pptx2txt %")
+    # Fallback: catppt from catdoc package
+    elif _check_tool_available(["catppt", "-h"]):
+        filters.append("pptx,ppt:catppt %")
+
+    return ",".join(filters)
+
+
+def _wildcard_to_regex(pattern: str) -> str:
+    """Convert plain text pattern with wildcards to regex.
+
+    Input is treated as plain text where only * has special meaning
+    (matches any characters). All regex special characters are escaped.
+
+    Args:
+        pattern: Plain text pattern with optional * wildcards.
+
+    Returns:
+        Regex pattern safe for matching.
+
+    Examples:
+        "accessib* parking" -> "accessib.* parking"
+        "test (value)" -> "test \\(value\\)"
+        "price: $50" -> "price: \\$50"
+    """
+    # First, escape all regex special characters except *
+    # We temporarily replace * with a placeholder
+    placeholder = "\x00WILDCARD\x00"
+    escaped = pattern.replace("*", placeholder)
+    escaped = re.escape(escaped)
+    # Restore wildcards as .* regex
+    escaped = escaped.replace(placeholder, ".*")
+    return escaped
+
+
+def _strip_extension(filename: str) -> str:
+    """Remove supported document extension from filename.
+
+    Args:
+        filename: Filename possibly with extension.
+
+    Returns:
+        Filename without the document extension.
+    """
+    return re.sub(EXTENSIONS_REGEX, '', filename, flags=re.IGNORECASE)
+
+
+def _truncate(text: str, max_length: int, suffix: str = "...") -> str:
+    """Truncate text to max length with suffix if needed (simple version).
+
+    Args:
+        text: Text to truncate.
+        max_length: Maximum allowed length.
+        suffix: Suffix to append when truncating.
+
+    Returns:
+        Original text if within limit, truncated text with suffix otherwise.
+    """
+    if len(text) <= max_length:
+        return text
+    return text[:max_length - len(suffix)] + suffix
+
+
+def _smart_truncate(
+    text: str,
+    max_chars: int,
+    format_hint: str = FORMAT_TEXT,
+    suffix: str = "..."
+) -> str:
+    """Truncate text intelligently preserving semantic meaning.
+
+    Algorithm (priority order):
+    1. If within limit, return as-is
+    2. For spreadsheets: prefer row boundaries (newlines)
+    3. For documents/text: prefer sentence boundaries
+    4. Try clause boundaries (;:,)
+    5. Try word boundaries (space)
+    6. Fallback: hard truncate
+
+    Args:
+        text: Text to truncate.
+        max_chars: Maximum characters allowed.
+        format_hint: Format category for splitting strategy.
+        suffix: Suffix to append when truncating.
+
+    Returns:
+        Truncated text with semantic boundaries preserved.
+    """
+    if len(text) <= max_chars:
+        return text
+
+    effective_max = max_chars - len(suffix)
+    if effective_max <= 0:
+        return suffix[:max_chars]
+
+    # Get the substring that needs to be trimmed
+    candidate = text[:effective_max]
+
+    # Strategy based on format
+    if format_hint == FORMAT_SPREADSHEET:
+        # For spreadsheets, prefer row boundaries (newlines)
+        boundaries = ["\n"]
+    elif format_hint == FORMAT_STRUCTURED:
+        # For structured data, prefer line boundaries
+        boundaries = ["\n", ". ", ".\n"]
+    else:
+        # For documents and text, prefer sentence boundaries
+        boundaries = [". ", ".\n", "! ", "!\n", "? ", "?\n", "\n\n"]
+
+    # Try to find a good break point
+    best_break = -1
+
+    # First pass: try preferred boundaries
+    for boundary in boundaries:
+        pos = candidate.rfind(boundary)
+        if pos > effective_max // 2:  # Only accept if we keep at least half
+            best_break = pos + len(boundary.rstrip())
+            break
+
+    # Second pass: try clause boundaries
+    if best_break == -1:
+        for sep in ["; ", ";\n", ": ", ":\n", ", ", ",\n"]:
+            pos = candidate.rfind(sep)
+            if pos > effective_max // 3:  # Accept if we keep at least 1/3
+                best_break = pos + 1  # Include the separator
+                break
+
+    # Third pass: try word boundary
+    if best_break == -1:
+        pos = candidate.rfind(" ")
+        if pos > effective_max // 4:  # Accept if we keep at least 1/4
+            best_break = pos
+
+    # Use the best break point found, or hard truncate
+    if best_break > 0:
+        return candidate[:best_break].rstrip() + suffix
+    else:
+        return candidate + suffix
+
+
+def _truncate_paragraph(text: str, max_chars: int = MAX_PARAGRAPH_CHARS) -> str:
+    """Truncate a single paragraph if it exceeds the limit.
+
+    Args:
+        text: Paragraph text.
+        max_chars: Maximum allowed characters (default: 1000).
+
+    Returns:
+        Truncated paragraph.
+    """
+    if len(text) <= max_chars:
+        return text
+    return _smart_truncate(text, max_chars, FORMAT_TEXT)
+
+
+def _parse_line(line: str) -> ParsedLine | None:
+    """Parse a single ugrep output line.
+
+    Args:
+        line: Raw line from ugrep output.
+
+    Returns:
+        ParsedLine dict if successfully parsed, None otherwise.
+    """
+    if line == "--" or not line.strip():
+        return None
+
+    # Try match line first (filepath:linenum:content)
+    match = MATCH_LINE_PATTERN.match(line)
+    if match:
+        filepath, _, linenum, content = match.groups()
+        return {
+            "filepath": filepath,
+            "linenum": int(linenum),
+            "content": content,
+            "is_match": True,
+            "format_hint": _detect_source_format(filepath),
+        }
+
+    # Try context line (filepath-linenum-content)
+    match = CONTEXT_LINE_PATTERN.match(line)
+    if match:
+        filepath, _, linenum, content = match.groups()
+        return {
+            "filepath": filepath,
+            "linenum": int(linenum),
+            "content": content,
+            "is_match": False,
+            "format_hint": _detect_source_format(filepath),
+        }
+
+    return None
+
+
+def _extract_section_header(lines: list[ParsedLine], match_idx: int) -> str:
+    """Look backwards from match to find a section header.
+
+    Detects various header formats:
+    - Numbered: 1.4, 5.2.1, 12.3.4.5
+    - Lettered: a), b), A., B.
+    - Roman numerals: I., II., III)
+    - Mixed: 4a), 3.1a)
+    - Structural: Chapter 1, Section 2.3, Appendix A
+    - Russian: Глава 1, Раздел 2, Приложение 1
+    - ALL CAPS titles
+
+    Args:
+        lines: List of parsed lines.
+        match_idx: Index of the current match line.
+
+    Returns:
+        Section header text if found, empty string otherwise.
+    """
+    start_idx = max(0, match_idx - HEADER_SEARCH_RANGE)
+
+    for i in range(match_idx - 1, start_idx, -1):
+        content = lines[i]["content"].strip()
+
+        # Skip empty lines
+        if not content:
+            continue
+
+        # Skip if too long for a header
+        if len(content) >= MAX_HEADER_LENGTH:
+            continue
+
+        # Try each section pattern in priority order
+        for pattern in SECTION_HEADER_PATTERNS:
+            if pattern.match(content):
+                return content
+
+        # Check all-caps header (must be reasonably short)
+        if len(content) < MAX_CAPS_HEADER_LENGTH and CAPS_HEADER_PATTERN.match(content):
+            # Ensure it has at least 2 words to avoid false positives
+            if len(content.split()) >= 2:
+                return content
+
+    return ""
+
+
+def _find_matching_patterns(content: str, patterns: list[str]) -> list[str]:
+    """Find which patterns match the given content.
+
+    Args:
+        content: Text content to search.
+        patterns: List of regex patterns.
+
+    Returns:
+        List of patterns that matched.
+    """
+    matched: list[str] = []
+    for pattern in patterns:
+        try:
+            if re.search(pattern, content, re.IGNORECASE):
+                matched.append(pattern)
+        except re.error:
+            pass
+    return matched
+
+
+def _build_context(
+    lines: list[ParsedLine],
+    match_idx: int,
+    filepath: str,
+    context_before: int,
+    context_after: int,
+    format_hint: str = FORMAT_TEXT
+) -> list[str]:
+    """Build context lines around a match.
+
+    Uses format-aware splitting:
+    - Document/text: paragraphs (double newlines)
+    - Spreadsheet: rows (single newlines), group nearby
+    - Structured: respect structural boundaries
+
+    Args:
+        lines: List of all parsed lines.
+        match_idx: Index of the match line.
+        filepath: Path of the current file.
+        context_before: Number of lines before match.
+        context_after: Number of lines after match.
+        format_hint: Format category for splitting strategy.
+
+    Returns:
+        List of context line contents (truncated to paragraph limit).
+    """
+    context_lines: list[str] = []
+
+    # Look backwards for context
+    backwards: list[str] = []
+    search_start = max(0, match_idx - context_before * 2)
+    for j in range(match_idx - 1, search_start, -1):
+        if lines[j]["filepath"] == filepath:
+            content = lines[j]["content"]
+            # Apply paragraph length limit
+            content = _truncate_paragraph(content)
+            backwards.append(content)
+            if len(backwards) >= context_before:
+                break
+    context_lines.extend(reversed(backwards))
+
+    # Add the match line (with paragraph limit)
+    match_content = _truncate_paragraph(lines[match_idx]["content"])
+    context_lines.append(match_content)
+
+    # Look forwards for context
+    forwards_count = 0
+    search_end = min(len(lines), match_idx + context_after * 2)
+    for j in range(match_idx + 1, search_end):
+        if lines[j]["filepath"] == filepath:
+            content = lines[j]["content"]
+            # Apply paragraph length limit
+            content = _truncate_paragraph(content)
+            context_lines.append(content)
+            forwards_count += 1
+            if forwards_count >= context_after:
+                break
+
+    return context_lines
+
+
+def _format_context(
+    lines: list[str],
+    max_chars: int,
+    format_hint: str = FORMAT_TEXT
+) -> str:
+    """Format context lines into a single string.
+
+    Args:
+        lines: List of context line contents.
+        max_chars: Maximum character limit.
+        format_hint: Format category for smart truncation.
+
+    Returns:
+        Formatted and truncated context string.
+    """
+    # Filter empty lines and dividers
+    filtered = [
+        line for line in lines
+        if line.strip() and not DIVIDER_PATTERN.match(line.strip())
+    ]
+
+    # Join with appropriate separator based on format
+    if format_hint == FORMAT_SPREADSHEET:
+        # Keep rows separate with single newlines
+        context_text = "\n".join(filtered)
+    else:
+        # Use newlines for other formats
+        context_text = "\n".join(filtered)
+
+    # Apply smart truncation
+    return _smart_truncate(context_text, max_chars, format_hint)
+
+
+# =============================================================================
+# Main Processing Functions
+# =============================================================================
+
+def parse_ugrep_output(
+    output: str,
+    max_chars: int,
+    context_before: int,
+    context_after: int,
+    patterns: list[str],
+    search_path: Path | None = None
+) -> list[ChunkDict]:
+    """Parse ugrep output into structured chunks.
+
+    Deduplicates by (document, line) and tracks which patterns matched.
+    Uses format-aware context building and smart truncation.
+
+    Args:
+        output: Raw ugrep output string.
+        max_chars: Maximum characters per chunk context.
+        context_before: Number of context lines before match.
+        context_after: Number of context lines after match.
+        patterns: List of search patterns.
+        search_path: Base search path for computing relative paths.
+
+    Returns:
+        List of chunk dictionaries, sorted by (document, line).
+    """
+    # First pass: parse all lines
+    parsed_lines: list[ParsedLine] = []
+    for line in output.split("\n"):
+        parsed = _parse_line(line)
+        if parsed:
+            parsed_lines.append(parsed)
+
+    if not parsed_lines:
+        return []
+
+    # Second pass: build chunks around each match line
+    chunks_dict: dict[tuple[str, int], ChunkDict] = {}
+
+    for i, parsed in enumerate(parsed_lines):
+        if not parsed["is_match"]:
+            continue
+
+        filepath = parsed["filepath"]
+        linenum = parsed["linenum"]
+        content = parsed["content"]
+        format_hint = parsed["format_hint"]
+        match_key = (filepath, linenum)
+
+        # If already processed, just update matched patterns
+        if match_key in chunks_dict:
+            for pattern in _find_matching_patterns(content, patterns):
+                if pattern not in chunks_dict[match_key]["matched_patterns"]:
+                    chunks_dict[match_key]["matched_patterns"].append(pattern)
+            continue
+
+        # Build new chunk with format-aware context
+        context_lines = _build_context(
+            parsed_lines, i, filepath, context_before, context_after, format_hint
+        )
+
+        # Compute relative file path
+        file_path_rel = filepath
+        if search_path:
+            try:
+                file_path_rel = str(Path(filepath).relative_to(search_path))
+            except ValueError:
+                # If path is not relative to search_path, use basename
+                file_path_rel = os.path.basename(filepath)
+
+        chunks_dict[match_key] = {
+            "document": _strip_extension(os.path.basename(filepath)),
+            "file_path": file_path_rel,
+            "line": linenum,
+            "section_header": _extract_section_header(parsed_lines, i),
+            "matched_patterns": _find_matching_patterns(content, patterns),
+            "match_text": _truncate(content.strip(), MAX_MATCH_TEXT_LENGTH),
+            "context": _format_context(context_lines, max_chars, format_hint)
+        }
+
+    # Sort by document, then line for deterministic ordering
+    chunks = list(chunks_dict.values())
+    chunks.sort(key=lambda x: (x["document"], x["line"]))
+    return chunks
+
+
+def load_patterns_from_file(filepath: str) -> list[str]:
+    """Load patterns from a file, one per line.
+
+    Args:
+        filepath: Path to patterns file (absolute or relative to cwd).
+
+    Returns:
+        List of pattern strings.
+
+    Raises:
+        SystemExit: If file not found.
+    """
+    file_path = Path(filepath)
+    if not file_path.is_absolute():
+        file_path = Path.cwd() / file_path
+
+    patterns: list[str] = []
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    patterns.append(line)
+    except FileNotFoundError:
+        error = {"error": f"Pattern file not found: {filepath}"}
+        print(json.dumps(error), file=sys.stderr)
+        sys.exit(1)
+
+    return patterns
+
+
+def build_ugrep_command(
+    filters: str,
+    patterns: list[str],
+    search_path: str,
+    context_before: int,
+    context_after: int,
+    ignore_case: bool
+) -> list[str]:
+    """Build the ugrep command with all arguments.
+
+    Args:
+        filters: Filter configuration string.
+        patterns: List of search patterns.
+        search_path: Path to search.
+        context_before: Lines of context before match.
+        context_after: Lines of context after match.
+        ignore_case: Whether to search case-insensitively.
+
+    Returns:
+        List of command arguments for subprocess.
+    """
+    cmd = [
+        "ugrep",
+        f"--filter={filters}",
+        "--jobs=4",  # Parallel search workers
+        "--mmap",    # Memory-mapped I/O for faster file access
+        "-r", "-H", "-n",
+        f"-B{context_before}",
+        f"-A{context_after}",
+    ]
+
+    if ignore_case:
+        cmd.append("-i")
+
+    for pattern in patterns:
+        cmd.extend(["-e", pattern])
+
+    cmd.append(search_path)
+    return cmd
+
+
+def build_ugrep_command_text_only(
+    patterns: list[str],
+    search_path: str,
+    context_before: int,
+    context_after: int,
+    ignore_case: bool
+) -> list[str]:
+    """Build ugrep command for text files only (no filters needed).
+
+    Args:
+        patterns: List of search patterns.
+        search_path: Path to search.
+        context_before: Lines of context before match.
+        context_after: Lines of context after match.
+        ignore_case: Whether to search case-insensitively.
+
+    Returns:
+        List of command arguments for subprocess.
+    """
+    cmd = [
+        "ugrep",
+        "--jobs=4",  # Parallel search workers
+        "--mmap",    # Memory-mapped I/O for faster file access
+        "-r", "-H", "-n",
+        f"-B{context_before}",
+        f"-A{context_after}",
+    ]
+
+    # Include only text file extensions
+    for ext in TEXT_EXTENSIONS:
+        cmd.append(f"--include=*.{ext}")
+
+    if ignore_case:
+        cmd.append("-i")
+
+    for pattern in patterns:
+        cmd.extend(["-e", pattern])
+
+    cmd.append(search_path)
+    return cmd
+
+
+def build_ugrep_command_cache(
+    patterns: list[str],
+    cache_path: str,
+    context_before: int,
+    context_after: int,
+    ignore_case: bool
+) -> list[str]:
+    """Build ugrep command for cached .txt files (no filters needed).
+
+    Args:
+        patterns: List of search patterns.
+        cache_path: Path to search index cache directory.
+        context_before: Lines of context before match.
+        context_after: Lines of context after match.
+        ignore_case: Whether to search case-insensitively.
+
+    Returns:
+        List of command arguments for subprocess.
+    """
+    cmd = [
+        "ugrep",
+        "--jobs=4",  # Parallel search workers
+        "--mmap",    # Memory-mapped I/O for faster file access
+        "-r", "-H", "-n",
+        f"-B{context_before}",
+        f"-A{context_after}",
+        "--include=*.txt",  # Only search .txt files in cache
+    ]
+
+    if ignore_case:
+        cmd.append("-i")
+
+    for pattern in patterns:
+        cmd.extend(["-e", pattern])
+
+    cmd.append(cache_path)
+    return cmd
+
+
+def run_search(cmd: list[str]) -> str | None:
+    """Execute ugrep search command.
+
+    Args:
+        cmd: Command arguments list.
+
+    Returns:
+        stdout output on success, None on empty results.
+
+    Raises:
+        SystemExit: On timeout or if ugrep not found.
+    """
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=SEARCH_TIMEOUT_SECONDS
+        )
+        output = result.stdout
+        if not output.strip():
+            return None
+        return output
+    except subprocess.TimeoutExpired:
+        print(ERROR_SEARCH_TIMEOUT, file=sys.stderr)
+        sys.exit(1)
+    except FileNotFoundError:
+        print(ERROR_UGREP_NOT_FOUND, file=sys.stderr)
+        sys.exit(1)
+
+
+def create_result(
+    chunks: list[ChunkDict],
+    start: int,
+    limit: int | None,
+    stats: SearchStats
+) -> ResultDict:
+    """Create paginated result object with stats.
+
+    Args:
+        chunks: All matching chunks.
+        start: Start index for pagination.
+        limit: Maximum number of chunks to return.
+        stats: Search statistics.
+
+    Returns:
+        Result dictionary with pagination and stats.
+    """
+    total = len(chunks)
+
+    if limit is not None:
+        paginated = chunks[start:start + limit]
+        total_pages = (total + limit - 1) // limit if limit > 0 else 1
+        current_page = (start // limit) + 1 if limit > 0 else 1
+    else:
+        paginated = chunks[start:]
+        total_pages = 1
+        current_page = 1
+
+    pagination: PaginationDict = {
+        "start": start,
+        "limit": limit,
+        "returned": len(paginated),
+        "total_chunks": total,
+        "current_page": current_page,
+        "total_pages": total_pages,
+    }
+
+    return {
+        "stats": stats,
+        "pagination": pagination,
+        "chunks": paginated
+    }
+
+
+def count_searchable_files(search_path: Path) -> tuple[int, int]:
+    """Count text and binary files in the search path.
+
+    Args:
+        search_path: Path to search directory or file.
+
+    Returns:
+        Tuple of (text_files_count, binary_files_count).
+    """
+    text_count = 0
+    binary_count = 0
+
+    if search_path.is_file():
+        ext = search_path.suffix.lower().lstrip(".")
+        if ext in TEXT_EXTENSIONS:
+            text_count = 1
+        elif ext in BINARY_EXTENSIONS:
+            binary_count = 1
+        return text_count, binary_count
+
+    for f in search_path.rglob("*"):
+        if not f.is_file():
+            continue
+        ext = f.suffix.lower().lstrip(".")
+        if ext in TEXT_EXTENSIONS:
+            text_count += 1
+        elif ext in BINARY_EXTENSIONS:
+            binary_count += 1
+
+    return text_count, binary_count
+
+
+# =============================================================================
+# Argument Parsing
+# =============================================================================
+
+def create_argument_parser() -> argparse.ArgumentParser:
+    """Create and configure the argument parser.
+
+    Returns:
+        Configured ArgumentParser instance.
+    """
+    parser = argparse.ArgumentParser(
+        description="RAG-optimized search for DOCX/PDF knowledge bases",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+Examples:
+  # Single pattern (exact text)
+  ugp-rag "fire safety" /path/to/knowledge_base/
+
+  # Single pattern with wildcard
+  ugp-rag "accessib*" /path/to/knowledge_base/
+
+  # Multiple patterns (OR logic, deduplicated results)
+  ugp-rag -e "accessib*" -e "disab*" -e "handicap*" /path/to/knowledge_base/
+
+  # Patterns from file (one per line)
+  ugp-rag -f /path/to/patterns.txt /path/to/knowledge_base/
+
+  # With options
+  ugp-rag -e "park*" -e "space*" /path/to/docs/ -m 1200 -B 5 -A 8
+
+  # Pagination: get chunks 10-14 (start=10, limit=5)
+  ugp-rag -e "pattern*" /path/to/docs/ --start 10 --limit 5
+
+  # Custom config directory for cached settings
+  ugp-rag "safety" /path/to/docs/ --config-dir /path/to/cache/
+
+Boolean Queries (requires pyparsing):
+  # AND: both terms must match in the same chunk
+  ugp-rag -q '"fire safety" AND "egress"' /path/to/docs/
+
+  # OR: either term matches
+  ugp-rag -q '"option A" OR "option B"' /path/to/docs/
+
+  # NOT: exclude chunks with term
+  ugp-rag -q '"safety" AND NOT "excluded"' /path/to/docs/
+
+  # Complex nested expressions
+  ugp-rag -q '("accessib* parking" AND "disab*") OR "handicap* space*"' /path/to/docs/
+
+  # Combine with -e patterns (OR logic between -q and -e)
+  ugp-rag -q '"fire safety" AND "egress"' -e "emergency exit*" /path/to/docs/
+
+Wildcards:
+  Use * to match any characters (like shell globbing)
+  "accessib*" matches "accessible", "accessibility", etc.
+  "fire * safety" matches "fire door safety", "fire exit safety", etc.
+        '''
+    )
+
+    # Required/main arguments
+    parser.add_argument(
+        "pattern", nargs="?", default=None,
+        help="Text pattern to search for (use * as wildcard, or use -e/-f)"
+    )
+    parser.add_argument(
+        "path",
+        help="Directory or file to search"
+    )
+
+    # Pattern options
+    parser.add_argument(
+        "-e", "--expr", action="append", dest="expressions", metavar="PATTERN",
+        help="Additional pattern (can be repeated for OR logic)"
+    )
+    parser.add_argument(
+        "-f", "--file", dest="pattern_file",
+        help="File with patterns, one per line"
+    )
+    parser.add_argument(
+        "-q", "--query", dest="boolean_query",
+        help=(
+            'Boolean query with AND/OR/NOT operators. '
+            'Example: \'("phrase one" AND "phrase two") OR "phrase three"\''
+        )
+    )
+
+    # Output options
+    parser.add_argument(
+        "-m", "--max-chars", type=int, default=DEFAULT_MAX_CHARS,
+        help=f"Max characters per chunk (default: {DEFAULT_MAX_CHARS})"
+    )
+    parser.add_argument(
+        "-B", "--before", type=int, default=DEFAULT_CONTEXT_BEFORE,
+        help=f"Context lines before match (default: {DEFAULT_CONTEXT_BEFORE})"
+    )
+    parser.add_argument(
+        "-A", "--after", type=int, default=DEFAULT_CONTEXT_AFTER,
+        help=f"Context lines after match (default: {DEFAULT_CONTEXT_AFTER})"
+    )
+
+    # Search options
+    parser.add_argument(
+        "-i", "--ignore-case", action="store_true", default=True,
+        help="Case insensitive search (default: True)"
+    )
+
+    # Pagination options
+    parser.add_argument(
+        "--start", type=int, default=DEFAULT_START,
+        help=f"Start index for pagination (0-based, default: {DEFAULT_START})"
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="Maximum number of chunks to return (default: all)"
+    )
+
+    # Configuration options
+    parser.add_argument(
+        "--config-dir", type=str, default=None,
+        help=f"Directory for cached configuration (default: {DEFAULT_CONFIG_DIR})"
+    )
+
+    # Ignored ugrep flags (for compatibility)
+    parser.add_argument("-r", "--recursive", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("-H", "--with-filename", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("-n", "--line-number", action="store_true", help=argparse.SUPPRESS)
+
+    return parser
+
+
+def collect_patterns(args: argparse.Namespace) -> tuple[list[str], ExprNode | None]:
+    """Collect patterns from all sources.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Tuple of (list of all patterns, optional boolean expression).
+    """
+    patterns: list[str] = []
+    bool_expr: ExprNode | None = None
+
+    if args.pattern:
+        patterns.append(args.pattern)
+
+    if args.expressions:
+        patterns.extend(args.expressions)
+
+    if args.pattern_file:
+        patterns.extend(load_patterns_from_file(args.pattern_file))
+
+    # Handle boolean query
+    if hasattr(args, 'boolean_query') and args.boolean_query:
+        if not BOOLEAN_PARSER_AVAILABLE:
+            print(ERROR_BOOLEAN_PARSER_NOT_AVAILABLE, file=sys.stderr)
+            sys.exit(1)
+
+        try:
+            bool_expr = parse_boolean_query(args.boolean_query)
+            # Extract terms from boolean expression and add to patterns
+            bool_terms = extract_terms(bool_expr)
+            patterns.extend(list(bool_terms))
+        except ValueError as e:
+            print(ERROR_BOOLEAN_QUERY_PARSE % str(e), file=sys.stderr)
+            sys.exit(1)
+
+    return patterns, bool_expr
+
+
+def filter_chunks_by_boolean_expr(
+    chunks: list[ChunkDict],
+    bool_expr: ExprNode,
+    ignore_case: bool = True
+) -> list[ChunkDict]:
+    """Filter chunks that satisfy the boolean expression.
+
+    Args:
+        chunks: List of chunk dictionaries.
+        bool_expr: Parsed boolean expression tree.
+        ignore_case: Whether to match case-insensitively.
+
+    Returns:
+        Filtered list of chunks that match the boolean expression.
+    """
+    filtered: list[ChunkDict] = []
+
+    for chunk in chunks:
+        # Evaluate against the full context (includes match and surrounding text)
+        if evaluate_expression(
+            bool_expr,
+            chunk["context"],
+            case_insensitive=ignore_case,
+            wildcard_to_regex=True
+        ):
+            filtered.append(chunk)
+
+    return filtered
+
+
+def resolve_search_path(path: str) -> str:
+    """Resolve search path to absolute.
+
+    Args:
+        path: User-provided path (absolute or relative).
+
+    Returns:
+        Absolute path string.
+    """
+    search_path = Path(path)
+    if not search_path.is_absolute():
+        search_path = Path.cwd() / search_path
+    return str(search_path.resolve())
+
+
+def _map_cache_paths_to_originals(
+    chunks: list[ChunkDict],
+    cache_dir: Path,
+    search_path: Path
+) -> list[ChunkDict]:
+    """Map cache file paths back to original paths in chunk results.
+
+    Cache files are named: <relative_path>.txt (e.g., "doc.docx.txt")
+    Original path: search_path / relative_path (e.g., "doc.docx")
+
+    Args:
+        chunks: List of chunk dictionaries with possible cache paths.
+        cache_dir: Path to the search index cache directory.
+        search_path: Original search path.
+
+    Returns:
+        Chunks with paths mapped back to originals.
+    """
+    cache_dir_str = str(cache_dir)
+
+    for chunk in chunks:
+        # Check if the document path is from cache
+        # The filepath is embedded in document name during parsing
+        # We need to fix this in the parse step - for now, this is a post-fix
+        pass
+
+    return chunks
+
+
+def _run_cached_search(
+    patterns: list[str],
+    search_path: Path,
+    index_dir: Path,
+    context_before: int,
+    context_after: int,
+    ignore_case: bool,
+    manifest: SearchIndexManifest
+) -> str:
+    """Run search on both text files and cache, combining results.
+
+    Args:
+        patterns: List of search patterns.
+        search_path: Original search path.
+        index_dir: Search index cache directory.
+        context_before: Lines of context before match.
+        context_after: Lines of context after match.
+        ignore_case: Whether to search case-insensitively.
+        manifest: Search index manifest for path mapping.
+
+    Returns:
+        Combined ugrep output with cache paths mapped to originals.
+    """
+    outputs: list[str] = []
+
+    # Search 1: Text files in original directory
+    cmd_text = build_ugrep_command_text_only(
+        patterns=patterns,
+        search_path=str(search_path),
+        context_before=context_before,
+        context_after=context_after,
+        ignore_case=ignore_case
+    )
+    output_text = run_search(cmd_text)
+    if output_text:
+        outputs.append(output_text)
+
+    # Search 2: Cached converted files
+    if index_dir.exists() and manifest["entries"]:
+        cmd_cache = build_ugrep_command_cache(
+            patterns=patterns,
+            cache_path=str(index_dir),
+            context_before=context_before,
+            context_after=context_after,
+            ignore_case=ignore_case
+        )
+        output_cache = run_search(cmd_cache)
+        if output_cache:
+            # Map cache paths back to original paths in the output
+            # Cache path: /cache/hash/subdir/file.docx.txt:123:content
+            # Original:   /search/path/subdir/file.docx:123:content
+            mapped_lines: list[str] = []
+            cache_prefix = str(index_dir) + os.sep
+
+            for line in output_cache.split("\n"):
+                if line.startswith(cache_prefix):
+                    # Remove cache prefix and .txt suffix
+                    remainder = line[len(cache_prefix):]
+                    # Find the first : or - that separates path from line number
+                    # Format: relative/path.docx.txt:123:content or with -
+                    for sep in [":", "-"]:
+                        if sep in remainder:
+                            first_sep = remainder.index(sep)
+                            cache_rel_path = remainder[:first_sep]
+                            rest = remainder[first_sep:]
+                            # Remove .txt suffix to get original relative path
+                            if cache_rel_path.endswith(".txt"):
+                                orig_rel_path = cache_rel_path[:-4]
+                                orig_full_path = str(search_path / orig_rel_path)
+                                line = orig_full_path + rest
+                            break
+                mapped_lines.append(line)
+            outputs.append("\n".join(mapped_lines))
+
+    return "\n".join(outputs)
+
+
+# =============================================================================
+# Main Entry Point
+# =============================================================================
+
+def main() -> None:
+    """Main entry point for ugp-rag."""
+    start_time = time.perf_counter()
+
+    parser = create_argument_parser()
+    args = parser.parse_args()
+
+    # Resolve paths
+    search_path_str = resolve_search_path(args.path)
+    search_path = Path(search_path_str)
+
+    # Resolve config directory
+    if args.config_dir:
+        config_dir = Path(args.config_dir)
+        if not config_dir.is_absolute():
+            config_dir = Path.cwd() / config_dir
+    else:
+        config_dir = DEFAULT_CONFIG_DIR
+
+    # Count searchable files
+    text_files, binary_files = count_searchable_files(search_path)
+
+    # Collect and validate patterns
+    patterns, bool_expr = collect_patterns(args)
+    if not patterns:
+        parser.error(ERROR_NO_PATTERNS)
+
+    # Convert wildcards to regex (internal implementation)
+    patterns = [_wildcard_to_regex(p) for p in patterns]
+
+    # Load tools configuration (for conversion)
+    filters = load_or_create_config(config_dir)
+    cache_path = _get_cache_path(config_dir)
+    cached_config = _load_cache(cache_path)
+    tools: ToolsDict = cached_config["tools"] if cached_config else _detect_tools()
+
+    # Get search index directory and validate/update cache
+    index_dir = _get_search_index_dir(config_dir, search_path)
+    manifest = _validate_and_update_cache(search_path, index_dir, tools)
+
+    # Count cached files
+    files_cached = len(manifest["entries"])
+
+    # Run cached search (text files + cache)
+    output = _run_cached_search(
+        patterns=patterns,
+        search_path=search_path,
+        index_dir=index_dir,
+        context_before=args.before,
+        context_after=args.after,
+        ignore_case=args.ignore_case,
+        manifest=manifest
+    )
+
+    # Calculate elapsed time
+    elapsed_ms = (time.perf_counter() - start_time) * 1000
+
+    # Build stats
+    stats: SearchStats = {
+        "elapsed_ms": round(elapsed_ms, 2),
+        "files_searched": text_files + files_cached,
+        "files_cached": files_cached,
+        "text_files": text_files,
+        "binary_files": binary_files,
+    }
+
+    # Handle empty results
+    if not output or not output.strip():
+        result = create_result([], args.start, args.limit, stats)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    # Parse and paginate results
+    chunks = parse_ugrep_output(
+        output=output,
+        max_chars=args.max_chars,
+        context_before=args.before,
+        context_after=args.after,
+        patterns=patterns,
+        search_path=search_path
+    )
+
+    # Apply boolean filtering if a boolean query was provided
+    if bool_expr is not None:
+        chunks = filter_chunks_by_boolean_expr(
+            chunks=chunks,
+            bool_expr=bool_expr,
+            ignore_case=args.ignore_case
+        )
+
+    # Update elapsed time after all processing
+    elapsed_ms = (time.perf_counter() - start_time) * 1000
+    stats["elapsed_ms"] = round(elapsed_ms, 2)
+
+    result = create_result(chunks, args.start, args.limit, stats)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
